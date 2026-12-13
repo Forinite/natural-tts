@@ -45,16 +45,15 @@ class MainActivity : Activity() {
             val text = input.text.toString().trim()
             if (text.isEmpty()) return@setOnClickListener
             stopAll()
-            var voice = voices[spinner.selectedItemPosition].second
-            if (voice.isEmpty()) {
-                val cjk = text.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN }
-                voice = if (cjk) "zh-CN-XiaoxiaoNeural" else "en-US-JennyNeural"
-            }
+            val sel = voices[spinner.selectedItemPosition].second
+            var en = "en-US-JennyNeural"
+            var zh = "zh-CN-XiaoxiaoNeural"
+            if (sel.startsWith("zh")) zh = sel else if (sel.isNotEmpty()) en = sel
             val r = rate()
             job = scope.launch {
                 try {
-                    status.text = "Generating voice…"
-                    val bytes = withContext(Dispatchers.IO) { EdgeTts.synthesize(text, voice, r) }
+                    status.text = "Generating voice (${EdgeTts.segment(text).size} part(s))…"
+                    val bytes = withContext(Dispatchers.IO) { EdgeTts.synthesize(text, en, zh, r) }
                     if (bytes.isEmpty()) { status.text = "No audio returned"; return@launch }
                     val f = File(cacheDir, "out.mp3").apply { writeBytes(bytes) }
                     player = MediaPlayer().apply {

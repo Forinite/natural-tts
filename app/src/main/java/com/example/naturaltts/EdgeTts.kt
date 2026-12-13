@@ -13,11 +13,14 @@ import kotlin.coroutines.resumeWithException
 /** Free neural TTS (Microsoft Edge "Read Aloud" voices) over WebSocket. Needs internet. */
 object EdgeTts {
     private const val TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
-    private const val VER = "130.0.2849.68"
+    private const val VER = "143.0.3650.75"
+    private const val MAJOR = "143"
+    @Volatile private var skew = 0L
+    private class Forbidden(val serverEpoch: Long?) : Exception("403 Forbidden")
     private val client = OkHttpClient()
 
     private fun gec(): String {
-        var t = System.currentTimeMillis() / 1000 + 11644473600L
+        var t = System.currentTimeMillis() / 1000 + skew + 11644473600L
         t -= t % 300
         val s = (t * 10_000_000L).toString() + TOKEN
         return MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.US_ASCII))
@@ -45,16 +48,48 @@ object EdgeTts {
         return out
     }
 
-    suspend fun synthesize(text: String, voice: String, ratePercent: Int): ByteArray {
+    private fun isZh(c: Char) = Character.UnicodeScript.of(c.code) == Character.UnicodeScript.HAN ||
+        c in '\u3000'..'\u303F' || c in '\uFF00'..'\uFFEF'
+
+    /** Splits text, in order, into the fewest runs that are each all-Chinese (true) or all-other/English (false).
+     *  Spaces, digits and ASCII punctuation stay with the run they follow. */
+    fun segment(text: String): List<Pair<Boolean, String>> {
+        val runs = mutableListOf<Pair<Boolean, StringBuilder>>()
+        val lead = StringBuilder()
+        for (c in text) {
+            val zh: Boolean? = when { isZh(c) -> true; c.isLetter() -> false; else -> null }
+            if (zh == null) {
+                if (runs.isEmpty()) lead.append(c) else runs.last().second.append(c)
+            } else if (runs.isEmpty() || runs.last().first != zh) {
+                runs.add(zh to StringBuilder(lead).append(c)); lead.clear()
+            } else runs.last().second.append(c)
+        }
+        return runs.map { it.first to it.second.toString() }
+    }
+
+    /** Synthesizes each run with its own voice and joins all audio into one MP3 (same format, so bytes concatenate). */
+    suspend fun synthesize(text: String, enVoice: String, zhVoice: String, ratePercent: Int): ByteArray {
         val all = ByteArrayOutputStream()
-        for (chunk in splitText(text)) {
-            if (chunk.isBlank()) continue
-            all.write(synthChunk(chunk, voice, ratePercent))
+        for ((zh, part) in segment(text)) {
+            for (chunk in splitText(part)) {
+                if (chunk.isBlank()) continue
+                all.write(synthChunk(chunk, if (zh) zhVoice else enVoice, ratePercent))
+            }
         }
         return all.toByteArray()
     }
 
-    private suspend fun synthChunk(text: String, voice: String, rate: Int): ByteArray =
+    private suspend fun synthChunk(text: String, voice: String, rate: Int): ByteArray {
+        repeat(2) {
+            try { return attempt(text, voice, rate) }
+            catch (e: Forbidden) {
+                e.serverEpoch?.let { skew = it - System.currentTimeMillis() / 1000 }
+            }
+        }
+        throw Exception("Microsoft rejected the request (403). Its required Edge version may have changed.")
+    }
+
+    private suspend fun attempt(text: String, voice: String, rate: Int): ByteArray =
         suspendCancellableCoroutine { cont ->
             val out = ByteArrayOutputStream()
             val url = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
@@ -63,7 +98,10 @@ object EdgeTts {
             val req = Request.Builder().url(url)
                 .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0")
+                    "(KHTML, like Gecko) Chrome/$MAJOR.0.0.0 Safari/537.36 Edg/$MAJOR.0.0.0")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Cache-Control", "no-cache")
+                .header("Cookie", "muid=${UUID.randomUUID().toString().replace("-", "").uppercase()};")
                 .header("Pragma", "no-cache").build()
             val lang = voice.substring(0, 5)
             val ws = client.newWebSocket(req, object : WebSocketListener() {
@@ -94,7 +132,9 @@ object EdgeTts {
                     out.write(b, start, b.size - start)
                 }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (cont.isActive) cont.resumeWithException(t)
+                    if (!cont.isActive) return
+                    if (response?.code == 403) cont.resumeWithException(Forbidden(response.headers.getDate("Date")?.time?.div(1000)))
+                    else cont.resumeWithException(t)
                 }
             })
             cont.invokeOnCancellation { ws.cancel() }
