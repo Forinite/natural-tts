@@ -12,9 +12,10 @@ import kotlin.coroutines.resumeWithException
 
 /** Free neural TTS (Microsoft Edge "Read Aloud" voices) over WebSocket. Needs internet. */
 object EdgeTts {
+    private const val ENDPOINT = "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1"
     private const val TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
-    private const val VER = "143.0.3650.75"
-    private const val MAJOR = "143"
+    private const val VER = "155.0.4283.45"
+    private const val MAJOR = "155"
     @Volatile private var skew = 0L
     private class Forbidden(val serverEpoch: Long?) : Exception("403 Forbidden")
     private val client = OkHttpClient()
@@ -86,15 +87,15 @@ object EdgeTts {
                 e.serverEpoch?.let { skew = it - System.currentTimeMillis() / 1000 }
             }
         }
-        throw Exception("Microsoft rejected the request (403). Its required Edge version may have changed.")
+        throw Exception("Microsoft rejected the request (403). The free voice service may have changed again.")
     }
 
     private suspend fun attempt(text: String, voice: String, rate: Int): ByteArray =
         suspendCancellableCoroutine { cont ->
             val out = ByteArrayOutputStream()
-            val url = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
-                "?TrustedClientToken=$TOKEN&Sec-MS-GEC=${gec()}&Sec-MS-GEC-Version=1-$VER" +
-                "&ConnectionId=${UUID.randomUUID().toString().replace("-", "")}"
+            val url = "$ENDPOINT?Ocp-Apim-Subscription-Key=$TOKEN" +
+                "&ConnectionId=${UUID.randomUUID().toString().replace("-", "")}" +
+                "&Sec-MS-GEC=${gec()}&Sec-MS-GEC-Version=1-$VER"
             val req = Request.Builder().url(url)
                 .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
