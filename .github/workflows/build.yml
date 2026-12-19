@@ -1,10 +1,11 @@
-name: Build APK
+name: Build
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
 jobs:
-  build:
+  android:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -12,8 +13,49 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
-      - run: gradle assembleDebug --no-daemon
+      - run: gradle :app:assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: NaturalTTS-debug-apk
+          name: NaturalTTS-android-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows }
+          - { os: macos-latest, name: macos }
+          - { os: ubuntu-latest, name: linux }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Build jars
+        run: gradle :desktop:stageDist --no-daemon
+      - name: Package app (bundled Java runtime, no install needed)
+        run: |
+          mkdir -p out
+          jpackage --type app-image --name NaturalTTS \
+            --input desktop/build/dist --main-jar desktop.jar \
+            --main-class com.example.naturaltts.desktop.MainKt \
+            --dest out
+      - name: Archive (mac/linux keep executable permissions)
+        if: matrix.os != 'windows-latest'
+        run: tar -czf NaturalTTS-${{ matrix.name }}.tar.gz -C out .
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-latest'
+        with:
+          name: NaturalTTS-windows
+          path: out/NaturalTTS
+      - uses: actions/upload-artifact@v4
+        if: matrix.os != 'windows-latest'
+        with:
+          name: NaturalTTS-${{ matrix.name }}
+          path: NaturalTTS-${{ matrix.name }}.tar.gz

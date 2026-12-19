@@ -5,4 +5,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "NaturalTTS"
-include(":app")
+include(":core", ":app", ":desktop")
