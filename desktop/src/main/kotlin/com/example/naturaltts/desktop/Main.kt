@@ -1,6 +1,9 @@
 package com.example.naturaltts.desktop
 
+import com.example.naturaltts.AiConfig
 import com.example.naturaltts.EdgeTts
+import com.example.naturaltts.MultiVoice
+import com.example.naturaltts.VoicePool
 import javazoom.jl.player.advanced.AdvancedPlayer
 import kotlinx.coroutines.*
 import java.awt.BorderLayout
@@ -9,6 +12,7 @@ import java.awt.Font
 import java.awt.GridLayout
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.prefs.Preferences
 import javax.swing.*
 
 private val voices = listOf(
@@ -27,6 +31,7 @@ private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 private var job: Job? = null
 private var player: AdvancedPlayer? = null
 private var lastAudio: ByteArray? = null
+private val prefs = Preferences.userRoot().node("naturaltts")
 
 fun main() = SwingUtilities.invokeLater { buildUi() }
 
@@ -40,6 +45,21 @@ private fun buildUi() {
     val speak = JButton("Speak")
     val stop = JButton("Stop")
     val save = JButton("Save MP3…")
+    val multi = JCheckBox("Multi-voice (AI finds the speakers)", prefs.getBoolean("multi", false))
+    val aiSettings = JButton("AI settings…")
+    multi.addActionListener { prefs.putBoolean("multi", multi.isSelected) }
+    aiSettings.addActionListener {
+        val url = JTextField(prefs.get("url", AiConfig.DEFAULT_URL), 36)
+        val model = JTextField(prefs.get("model", AiConfig.DEFAULT_MODEL))
+        val key = JPasswordField(prefs.get("key", ""))
+        val panel = JPanel(GridLayout(0, 1, 0, 4)).apply {
+            add(JLabel("Free key: aistudio.google.com/apikey (Google Gemini). Any OpenAI-compatible service works."))
+            add(JLabel("Endpoint")); add(url); add(JLabel("Model")); add(model); add(JLabel("API key")); add(key)
+        }
+        if (JOptionPane.showConfirmDialog(frame, panel, "AI settings", JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION) {
+            prefs.put("url", url.text.trim()); prefs.put("model", model.text.trim()); prefs.put("key", String(key.password).trim())
+        }
+    }
 
     speed.addChangeListener { speedLabel.text = "Speed: ${"%+d".format(speed.value)}%" }
 
@@ -59,10 +79,22 @@ private fun buildUi() {
         var zh = "zh-CN-XiaoxiaoNeural"
         if (sel.startsWith("zh")) zh = sel else if (sel.isNotEmpty()) en = sel
         val rate = speed.value
+        val useAi = multi.isSelected
+        val cfg = AiConfig(prefs.get("url", AiConfig.DEFAULT_URL), prefs.get("model", AiConfig.DEFAULT_MODEL), prefs.get("key", "").trim())
+        if (useAi && cfg.apiKey.isEmpty()) { status.text = "Add your AI key under AI settings first"; return@addActionListener }
         job = scope.launch {
             try {
-                ui { status.text = "Generating voice (${EdgeTts.segment(text).size} part(s))…" }
-                val bytes = EdgeTts.synthesize(text, en, zh, rate)
+                val bytes = if (useAi) {
+                    ui { status.text = "AI is reading the text…" }
+                    val (speakers, lines) = MultiVoice.analyze(text, cfg) { m -> ui { status.text = m } }
+                    val used = speakers.filter { s -> lines.any { it.speakerId == s.id } }
+                    val voiceMap = VoicePool.assign(used, en, zh)
+                    val cast = "Cast (${used.size}): " + VoicePool.castSummary(used, voiceMap).replace("\n", "; ")
+                    MultiVoice.synthesizeLines(lines, used, voiceMap, rate) { m -> ui { status.text = "<html>$cast<br>$m</html>" } }
+                } else {
+                    ui { status.text = "Generating voice (${EdgeTts.segment(text).size} part(s))…" }
+                    EdgeTts.synthesize(text, en, zh, rate)
+                }
                 if (bytes.isEmpty()) { ui { status.text = "No audio returned" }; return@launch }
                 lastAudio = bytes
                 val p = AdvancedPlayer(ByteArrayInputStream(bytes))
@@ -73,7 +105,7 @@ private fun buildUi() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                ui { status.text = "Error: ${e.message} (check internet)" }
+                ui { status.text = "Error: ${e.message}" }
             }
         }
     }
@@ -91,6 +123,7 @@ private fun buildUi() {
     val controls = JPanel(GridLayout(0, 1, 0, 6)).apply {
         border = BorderFactory.createEmptyBorder(8, 0, 0, 0)
         add(voiceBox)
+        add(JPanel(BorderLayout()).apply { add(multi, BorderLayout.CENTER); add(aiSettings, BorderLayout.EAST) })
         add(speedLabel)
         add(speed)
         add(JPanel(GridLayout(1, 3, 8, 0)).apply { add(speak); add(stop); add(save) })
