@@ -1,5 +1,6 @@
 package com.example.naturaltts
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.*
 import okio.ByteString
@@ -17,6 +18,11 @@ object EdgeTts {
     private const val VER = "155.0.4283.45"
     private const val MAJOR = "155"
     @Volatile private var skew = 0L
+    private class RateLimited : Exception("429 Too Many Requests")
+    private val cache = object : LinkedHashMap<String, ByteArray>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?) = size > 60
+    }
+    @Volatile private var lastStart = 0L
     private class Forbidden(val serverEpoch: Long?) : Exception("403 Forbidden")
     private val client = OkHttpClient()
 
@@ -37,13 +43,17 @@ object EdgeTts {
     private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         .replace("\"", "&quot;").replace("'", "&apos;")
 
-    fun splitText(text: String, max: Int = 800): List<String> {
-        val parts = Regex("[^。！？.!?\\n]+[。！？.!?\\n]*").findAll(text).map { it.value }.toList()
+    fun splitText(text: String, maxBytes: Int = 3000): List<String> {
+        val parts = Regex("[^。！？.!?\\n]+[。！？.!?\\n]*").findAll(text).map { it.value }
+            .flatMap { p -> if (p.toByteArray().size > maxBytes) p.chunked(maxBytes / 3).asSequence() else sequenceOf(p) }
+            .toList()
         val out = mutableListOf<String>()
         val cur = StringBuilder()
+        var bytes = 0
         for (p in parts) {
-            if (cur.length + p.length > max && cur.isNotBlank()) { out.add(cur.toString()); cur.clear() }
-            cur.append(p)
+            val n = p.toByteArray().size
+            if (bytes + n > maxBytes && cur.isNotBlank()) { out.add(cur.toString()); cur.clear(); bytes = 0 }
+            cur.append(p); bytes += n
         }
         if (cur.isNotBlank()) out.add(cur.toString())
         return out
@@ -81,13 +91,27 @@ object EdgeTts {
     }
 
     private suspend fun synthChunk(text: String, voice: String, rate: Int): ByteArray {
-        repeat(2) {
-            try { return attempt(text, voice, rate) }
-            catch (e: Forbidden) {
+        val key = "$voice|$rate|$text"
+        synchronized(cache) { cache[key] }?.let { return it }
+        var backoff = 2000L
+        var forbidden = 0
+        repeat(6) {
+            val wait = lastStart + 500 - System.currentTimeMillis() // pace: >= 0.5 s between connections
+            if (wait > 0) delay(wait)
+            lastStart = System.currentTimeMillis()
+            try {
+                val audio = attempt(text, voice, rate)
+                if (audio.isNotEmpty()) synchronized(cache) { cache[key] = audio }
+                return audio
+            } catch (e: Forbidden) {
+                if (++forbidden >= 2) throw Exception("Microsoft rejected the request (403). The free voice service may have changed again.")
                 e.serverEpoch?.let { skew = it - System.currentTimeMillis() / 1000 }
+            } catch (e: RateLimited) {
+                delay(backoff + (0..500).random())
+                backoff *= 2
             }
         }
-        throw Exception("Microsoft rejected the request (403). The free voice service may have changed again.")
+        throw Exception("Microsoft is limiting requests (429). Wait a minute and try again.")
     }
 
     private suspend fun attempt(text: String, voice: String, rate: Int): ByteArray =
@@ -135,6 +159,7 @@ object EdgeTts {
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (!cont.isActive) return
                     if (response?.code == 403) cont.resumeWithException(Forbidden(response.headers.getDate("Date")?.time?.div(1000)))
+                    else if (response?.code == 429 || response?.code == 503) cont.resumeWithException(RateLimited())
                     else cont.resumeWithException(t)
                 }
             })
